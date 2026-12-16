@@ -833,7 +833,8 @@ def discover_all_clusters():
 def sync_default_group_route():
     """Sync the default group membership with current cluster container state.
 
-    - Adds new running containers to the default group
+    - Adds newly discovered containers (any status) to the default group
+    - Refreshes tracked fields of existing rows from discovery
     - Removes containers that no longer exist on any configured cluster
     """
     import logging
@@ -846,7 +847,7 @@ def sync_default_group_route():
             'success': True,
             'added': result['added'],
             'removed': result['removed'],
-            'skipped_not_running': result['skipped_not_running'],
+            'refreshed': result.get('refreshed', []),
             'errors': result['errors'],
         })
     except Exception as e:

@@ -248,6 +248,13 @@ def discover_proxmox_containers(proxmox_host, proxmox_user=None, proxmox_passwor
 
     Returns:
         List of dicts with name, container_id, status, node, primary_ip, etc.
+
+    Raises:
+        ValueError: on missing host/user/credentials.
+        ConnectionError: when the cluster cannot be reached (DNS failure,
+            auth failure, or connection error).  Callers must NOT treat a
+            failed discovery as an empty cluster — that would let
+            sync_default_group() delete every container of that cluster.
     """
     if not proxmox_host:
         raise ValueError("proxmox_host is required")
@@ -284,12 +291,13 @@ def discover_proxmox_containers(proxmox_host, proxmox_user=None, proxmox_passwor
             )
             resolved_ips = set(info[4][0] for info in infos)
             print(f"[DNS] Resolved '{proxmox_host}' -> {resolved_ips}")
-        except Exception:
-            print(f"[ERROR] Cannot resolve hostname '{proxmox_host}'. "
-                  f"DNS may be misconfigured on this host. "
-                  f"You can try providing the cluster's direct IP via the 'host' "
-                  f"field in the Discovery form (e.g., 192.168.86.19).")
-            return []
+        except Exception as e:
+            msg = (f"Cannot resolve hostname '{proxmox_host}'. "
+                   f"DNS may be misconfigured on this host. "
+                   f"You can try providing the cluster's direct IP via the 'host' "
+                   f"field in the Discovery form (e.g., 192.168.86.19).")
+            print(f"[ERROR] {msg}")
+            raise ConnectionError(msg) from e
 
     print(f"[DEBUG] Connecting to {base_url} as {full_user_with_key}")
     auth_type = 'API token' if has_token else 'password'
@@ -322,11 +330,11 @@ def discover_proxmox_containers(proxmox_host, proxmox_user=None, proxmox_passwor
         else:
             print(f"         Has password: True")
         print(f"         Error: {e}")
-        return []
+        raise ConnectionError(f"Authentication failed for {proxmox_host}: {e}") from e
     except Exception as e:
         print(f"[ERROR] Connection failed to {proxmox_host}:{proxmox_port}:")
         print(f"         {type(e).__name__}: {e}")
-        return []
+        raise ConnectionError(f"Cannot reach Proxmox at {proxmox_host}:{proxmox_port}: {e}") from e
 
     discovered = []
 
@@ -497,7 +505,12 @@ def discover_from_cluster(cluster):
 def sync_default_group():
     """Scan all configured clusters and sync the default group membership.
 
-    * Adds running containers found on the clusters but missing from the DB.
+    * Adds any container found on a reachable cluster that is missing from the
+      DB — including stopped ones.  (Only removal of a DB row requires the
+      container to be confirmed gone, so tracking stopped containers is safe;
+      they simply get patched once they are running.)
+    * Refreshes tracked fields (name, status, ssh_host) of existing DB rows
+      from discovery, so renames / start-stop transitions stay in sync.
     * Links existing DB containers to the cluster they live on (so they can be
       diffed in future syncs).
     * Removes DB entries for containers that no longer exist on their synced
@@ -507,12 +520,12 @@ def sync_default_group():
     Returns:
         dict with keys: added (list of new container names), removed (list of
         deleted names), tagged (int of existing containers linked to a cluster),
-        skipped_not_running (int), errors (list)
+        errors (list)
     """
     from .database import (get_all_proxmox_clusters, delete_container,
                            get_default_schedule, get_default_ssh_user)
 
-    result = {'added': [], 'removed': set(), 'skipped_not_running': 0,
+    result = {'added': [], 'removed': set(), 'refreshed': [],
               'tagged': 0, 'errors': []}
 
     # Only sync if a default schedule is configured and enabled
@@ -532,7 +545,7 @@ def sync_default_group():
     # succeeded, so a transient API outage can never mass-delete containers.
     ok_clusters = set()
     cluster_seen = {}      # cluster_id -> {'vmids': set, 'names': set}
-    known_containers = {}  # vmid -> discovered info (running only, for adds)
+    known_containers = {}  # vmid -> discovered info (any status, for adds)
     for cluster in clusters:
         cid = cluster['id']
         try:
@@ -544,16 +557,13 @@ def sync_default_group():
         ok_clusters.add(cid)
         seen = cluster_seen.setdefault(cid, {'vmids': set(), 'names': set()})
         for c in containers:
-            if c['status'] != 'running':
-                result['skipped_not_running'] += 1
             seen['vmids'].add(c['container_id'])
             seen['names'].add(c['name'])
-            if c['status'] == 'running':
-                known_containers[c['container_id']] = {
-                    'cluster_id': cid,
-                    'cluster_name': cluster['name'],
-                    **c,
-                }
+            known_containers.setdefault(c['container_id'], {
+                'cluster_id': cid,
+                'cluster_name': cluster['name'],
+                **c,
+            })
 
     # For every managed container, link it to the cluster it lives on and drop
     # it if it's confirmed gone from that cluster.
@@ -576,7 +586,29 @@ def sync_default_group():
                 # Not seen on any reachable cluster — leave it alone (don't guess).
                 continue
 
-        # 2) Remove a container only when its own cluster was reached this run
+        # 2) Refresh mutable fields (name, status, ssh_host) of an existing row
+        #    from discovery, so renames / start-stop transitions stay in sync.
+        if tagged_cid in ok_clusters:
+            seen = cluster_seen[tagged_cid]
+            fresh = (known_containers.get(container['container_id'])
+                     or (container['name'] in seen['names']
+                         and next((i for i in known_containers.values()
+                                   if i['name'] == container['name']), None)))
+            if fresh:
+                updates = {}
+                if fresh.get('name') and fresh['name'] != container.get('name'):
+                    updates['name'] = fresh['name']
+                if fresh.get('status') and fresh['status'] != container.get('status'):
+                    updates['status'] = fresh['status']
+                if fresh.get('primary_ip') and fresh['primary_ip'] != container.get('ssh_host'):
+                    updates['ssh_host'] = fresh['primary_ip']
+                if updates:
+                    save_container({**container, 'last_cluster_id': tagged_cid, **updates})
+                    result['refreshed'].append(fresh.get('name') or container['name'])
+                    logger.info(f"Refreshed container row: {updates} "
+                                f"(vmid={container['container_id']})")
+
+        # 3) Remove a container only when its own cluster was reached this run
         #    and we confirmed it's gone there (matched by vmid or name).
         if tagged_cid in ok_clusters:
             seen = cluster_seen[tagged_cid]
@@ -587,9 +619,9 @@ def sync_default_group():
                 delete_container(container['id'])
                 result['removed'].add(container['name'])
 
-    # Add new running containers that aren't in the DB yet
+    # Add newly discovered containers (any status) that aren't in the DB yet
     from .database import get_container_by_cid, get_container_by_name
-    for vmid, info in known_containers.items():
+    for vmid, info in sorted(known_containers.items(), key=lambda kv: int(kv[0])):
         existing = get_container_by_cid(vmid) or get_container_by_name(info['name'])
         if not existing:
             container_data = {
@@ -608,7 +640,8 @@ def sync_default_group():
                 from .database import save_container
                 save_container(container_data)
                 result['added'].append(info['name'])
-                logger.info(f"Auto-added container from cluster '{info['cluster_name']}': {info['name']}")
+                logger.info(f"Auto-added container from cluster '{info['cluster_name']}': "
+                            f"{info['name']} (vmid={vmid}, status={info.get('status', 'unknown')})")
             except Exception as e:
                 logger.error(f"Failed to add container {info['name']}: {e}")
                 result['errors'].append(f"{info['name']}: {e}")

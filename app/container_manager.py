@@ -7,6 +7,7 @@ from .database import get_all_containers, get_container_by_id, save_container
 # We don't actually need to import execute_ssh_command here - it's used in patch_engine directly
 # The error message may have been misleading or from a cached version
 from .patch_engine import patch_engine, is_local_host
+from . import proxmox_api as pa
 
 logger = logging.getLogger(__name__)
 
@@ -34,30 +35,25 @@ class ContainerManager:
 
         Returns:
             List of dicts with name, container_id, status, node, primary_ip, etc.
+
+        Raises:
+            ConnectionError: when the cluster cannot be reached or auth fails.
+                Callers must not treat this as "cluster has no containers" —
+                sync_default_group() uses it to decide whether a cluster is
+                reachable for deletion checks.
         """
         if not proxmox_host:
-            logger.warning("discover_containers_from_proxmox called without proxmox_host")
-            return []
+            raise ValueError("discover_containers_from_proxmox called without proxmox_host")
 
-        from . import proxmox_api as pa
-
-        try:
-            discovered = pa.discover_proxmox_containers(
-                proxmox_host=proxmox_host,
-                proxmox_user=proxmox_user,
-                proxmox_password=proxmox_password,
-                proxmox_port=proxmox_port,
-                verify_ssl=verify_ssl,
-                token_name=token_name,
-                token_value=token_value,
-            )
-            return discovered
-        except ValueError as e:
-            logger.warning(f"Cannot discover: {e}")
-            return []
-        except Exception as e:
-            logger.error(f"Error discovering containers from Proxmox: {e}")
-            return []
+        return pa.discover_proxmox_containers(
+            proxmox_host=proxmox_host,
+            proxmox_user=proxmox_user,
+            proxmox_password=proxmox_password,
+            proxmox_port=proxmox_port,
+            verify_ssl=verify_ssl,
+            token_name=token_name,
+            token_value=token_value,
+        )
 
     def import_proxmox_containers(self, proxmox_containers, ssh_user='root', ssh_port=22, cluster_id=None):
         """Save discovered containers into the database.
@@ -88,19 +84,15 @@ class ContainerManager:
             return {'imported': 0, 'skipped': 0, 'errors': [str(e)]}
 
     def discover_from_cluster(self, cluster):
-        """Discover containers from a stored cluster definition."""
-        if not cluster or not cluster.get('host'):
-            logger.warning("discover_from_cluster called without valid cluster")
-            return []
+        """Discover containers from a stored cluster definition.
 
-        try:
-            return pa.discover_from_cluster(cluster)
-        except ValueError as e:
-            logger.warning(f"Cannot discover from cluster: {e}")
-            return []
-        except Exception as e:
-            logger.error(f"Error discovering from cluster '{cluster.get('name', '?')}': {e}")
-            return []
+        Raises whatever pa.discover_from_cluster raises (ValueError for
+        missing credentials, ConnectionError when the cluster is unreachable).
+        """
+        if not cluster or not cluster.get('host'):
+            raise ValueError("discover_from_cluster called without valid cluster")
+
+        return pa.discover_from_cluster(cluster)
 
     def sync_default_group(self):
         """Sync default group membership with current cluster container state."""
@@ -108,7 +100,7 @@ class ContainerManager:
             return pa.sync_default_group()
         except Exception as e:
             logger.error(f"Error syncing default group: {e}")
-            return {'added': [], 'removed': [], 'skipped_not_running': 0, 'errors': [str(e)]}
+            return {'added': [], 'removed': [], 'errors': [str(e)]}
 
     def add_container(self, name, container_id, ssh_host=None, ssh_port=22, ssh_user='root',
                      snapshot_enabled=True):
